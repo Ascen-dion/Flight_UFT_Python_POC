@@ -1,0 +1,1 @@
+﻿var __testDataSource={items:[{dataFilePath:'Default.xlsx',dataFileFormat:'excel',dataFileFolder:'C:\\Users\\saisr\\Downloads\\boa_migration_poc\\Flight_UFT_Python_POC\\UFT_Driver_Test\\GUITest1\\Res3',namePairs:[]}]};

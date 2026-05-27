@@ -1,0 +1,144 @@
+﻿import sys
+import os
+import time
+import openpyxl
+import xml.etree.ElementTree as ET
+from datetime import datetime
+
+# ==============================================================================
+# 1. FORCE THE UFT BRIDGE (BYPASSING THE BROKEN INSTALLER)
+# ==============================================================================
+uft_core_path = r"C:\Program Files (x86)\OpenText\Functional Testing\bin"
+uft_py_path = r"C:\Program Files (x86)\OpenText\Functional Testing\bin\Python"
+
+# Insert the paths at the front of sys.path so Python checks UFT's core files directly
+for path in [uft_core_path, uft_py_path]:
+    if os.path.exists(path) and path not in sys.path:
+        sys.path.insert(0, path)
+
+# Attempt the native import from the compiled binaries
+try:
+    from uft import *
+    print("SUCCESS: Native UFT Bridge Connected!")
+except ModuleNotFoundError:
+    print("FATAL: OpenText binaries are physically missing from the system.")
+    sys.exit(1)
+
+
+# ==============================================================================
+# 2. SET UP PATHS & DYNAMIC IMPORTS
+# ==============================================================================
+base_dir = r"C:\Users\saisr\Downloads\boa_migration_poc\Flight_UFT_Python_POC"
+lib_path = os.path.join(base_dir, "Libraries")
+engine_path = os.path.join(base_dir, "ExecutionEngine")
+test_data_path = os.path.join(base_dir, "TestData", "Master_TestData.xlsx")
+
+# Inject our Libraries folder into the Python path so UFT can find our custom functions
+if lib_path not in sys.path:
+    sys.path.append(lib_path)
+
+import flight_app_functions as library
+
+
+# ==============================================================================
+# 3. LOAD OBJECT REPOSITORY
+# ==============================================================================
+# We reuse the legacy binary repository natively!
+RepositoriesCollection.Add(os.path.join(base_dir, "ObjectRepository", "Flight_OR.tsr"))
+
+
+# ==============================================================================
+# 4. MASTER EXECUTION ENGINE
+# ==============================================================================
+def run_jarvis_python():
+    print("Initializing UFT Python Execution Engine...")
+    
+    # Open Excel without launching the heavy COM Application (Massive speed boost over VBScript!)
+    wb = openpyxl.load_workbook(test_data_path, data_only=True)
+    master_sheet = wb["MasterControl"]
+    
+    headers = [cell.value for cell in master_sheet[1]]
+
+    # Loop through the rows in Excel
+    for row in master_sheet.iter_rows(min_row=2, values_only=True):
+        row_dict = dict(zip(headers, row))
+        
+        if str(row_dict.get("ExecutionFlag", "")).upper() == "YES":
+            test_id = row_dict.get("TestID")
+            template = row_dict.get("ExecutionFlowTemplate")
+            test_status = "PASS"
+            
+            print(f"\n{'-'*50}\nStarting Execution for: {test_id}")
+            
+            # --- A. FILE ROUTING: TRACKING STATE ---
+            working_file = os.path.join(engine_path, "Working", f"{test_id}.txt")
+            with open(working_file, "w") as f:
+                f.write(f"Status: RUNNING\nStart Time: {datetime.now().isoformat()}\n")
+
+            # --- B. DYNAMIC RELATIONAL DATA MAPPING ---
+            test_data_dict = {**row_dict}
+            for sheet_name in wb.sheetnames:
+                if sheet_name != "MasterControl":
+                    child_sheet = wb[sheet_name]
+                    child_headers = [cell.value for cell in child_sheet[1]]
+                    for child_row in child_sheet.iter_rows(min_row=2, values_only=True):
+                        child_dict = dict(zip(child_headers, child_row))
+                        if child_dict.get("TestID") == test_id:
+                            test_data_dict.update(child_dict)
+                            break
+
+            # --- C. PARSE XML FLOW TEMPLATE ---
+            xml_path = os.path.join(base_dir, "InputFlowTemplates", template)
+            tree = ET.parse(xml_path)
+            root = tree.getroot()
+            
+            # --- D. DYNAMIC KEYWORD EXECUTION ---
+            try:
+                for keyword in root.findall(".//Keyword"):
+                    keyword_name = keyword.attrib.get("name")
+                    print(f"  Executing Step: [{keyword_name}]")
+                    
+                    # Python's equivalent of VBScript's Eval()
+                    if hasattr(library, keyword_name):
+                        func = getattr(library, keyword_name)
+                        func(test_data_dict) # Pass the mapped data to the function
+                    else:
+                        raise Exception(f"Keyword '{keyword_name}' not found in flight_app_functions.py")
+                        
+            except Exception as e:
+                print(f"  [FATAL ERROR] {str(e)}")
+                test_status = "FAIL"
+                
+                # Report failure to native UFT Reporter
+                Reporter.ReportEvent(micFail, "Execution Failed", str(e))
+                
+                # Cleanup the app upon failure
+                os.system("taskkill /F /IM FlightsGUI.exe /T")
+
+            # --- E. FINALIZE TRACKING LOGS ---
+            with open(working_file, "a") as f:
+                f.write(f"Status: {test_status}\nEnd Time: {datetime.now().isoformat()}\n")
+            
+            comp_file = os.path.join(engine_path, "Completed", f"{test_id}.txt")
+            if os.path.exists(comp_file):
+                os.remove(comp_file)
+            os.rename(working_file, comp_file)
+            
+            print(f"Execution Completed for: {test_id} [{test_status}]")
+
+
+# ==============================================================================
+# 5. MAIN EXECUTION TRIGGER
+# ==============================================================================
+try:
+    # Launch application natively via SystemUtil
+    SystemUtil.Run("C:\\Program Files (x86)\\OpenText\\UFT One\\samples\\Flights Application\\FlightsGUI.exe")
+    run_jarvis_python()
+except Exception as e:
+    # Fallback to standard print if Reporter fails
+    try:
+        Reporter.ReportEvent(micFail, "Framework Crash", str(e))
+    except NameError:
+        print(f"Framework Crash: {str(e)}")
+finally:
+    os.system("taskkill /F /IM FlightsGUI.exe /T")
